@@ -7,7 +7,7 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
     <Description>Pure managed x86, x64 and ARM64 function detours.</Description>
-    <PackageId>StArraySharp.Seam</PackageId>
+    <PackageId>StArray.Seam</PackageId>
     <Version>1.0.0</Version>
     <Authors>StArraySharp</Authors>
     <PackageProjectUrl>https://github.com/StArraySharp/Seam</PackageProjectUrl>

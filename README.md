@@ -15,10 +15,10 @@ SeamHook HookUnManaged(nint method, Delegate replace, out nint orig,
 
 ## 使用
 
-NuGet 包 ID 为 `StArraySharp.Seam`（NuGet 上的 `Seam` 属于另一个项目），程序集名和 API 仍为 `Seam`。
+NuGet 包 ID 为 `StArray.Seam`（NuGet 上的 `Seam` 属于另一个项目），程序集名和 API 仍为 `Seam`。
 
 ```bash
-dotnet add package StArraySharp.Seam --version 1.0.0
+dotnet add package StArray.Seam --version 1.0.0
 ```
 
 也可以将 `Seam.csproj` 作为项目引用。源码仓库：[StArraySharp/Seam](https://github.com/StArraySharp/Seam)。使用托管 Hook 的**可执行项目**需要禁用分层编译：
