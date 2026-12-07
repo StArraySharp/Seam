@@ -1,0 +1,148 @@
+# Seam
+
+.NET 10 函数 Hook 类库。库和指令重定位逻辑均使用 C#；x86/x64 解码使用纯托管的 [Iced 1.21.0](https://github.com/icedland/iced)。不需要编译或分发额外的 C/C++ 动态库，页保护、内存映射和指令缓存操作通过 P/Invoke 调用操作系统。
+
+```csharp
+SeamHook HookManaged(MethodInfo method, Delegate replace, out Delegate orig,
+    SeamOptions? options = null);
+
+SeamHook HookManaged<TDelegate>(MethodInfo method, TDelegate replace,
+    out TDelegate orig, SeamOptions? options = null) where TDelegate : Delegate;
+
+SeamHook HookUnManaged(nint method, Delegate replace, out nint orig,
+    SeamOptions? options = null);
+```
+
+## 使用
+
+NuGet 包 ID 为 `StArraySharp.Seam`（NuGet 上的 `Seam` 属于另一个项目），程序集名和 API 仍为 `Seam`。
+
+```bash
+dotnet add package StArraySharp.Seam --version 1.0.0
+```
+
+也可以将 `Seam.csproj` 作为项目引用。源码仓库：[StArraySharp/Seam](https://github.com/StArraySharp/Seam)。使用托管 Hook 的**可执行项目**需要禁用分层编译：
+
+```xml
+<PropertyGroup>
+  <TieredCompilation>false</TieredCompilation>
+</PropertyGroup>
+```
+
+也可以在进程启动前设置 `DOTNET_TieredCompilation=0`。库不能在进程启动后可靠地关闭 JIT 分层编译，默认会检查该配置。若明确接受 tier promotion/ReJIT 导致 Hook 失效，可以设置 `AllowTieredCompilation = true`。
+
+托管静态方法，包含调用原函数的闭包：
+
+```csharp
+using System.Reflection;
+using System.Runtime.CompilerServices;
+
+Func<int, int> original = null!;
+Func<int, int> replacement = value => original(value) + 100;
+MethodInfo method = typeof(Target).GetMethod(nameof(Target.Calculate))!;
+
+using (var hook = Seam.HookManaged(method, replacement, out original))
+{
+    Console.WriteLine(Target.Calculate(5)); // 110
+    Console.WriteLine(original(5));         // 10
+}
+Console.WriteLine(Target.Calculate(5));     // 10，已恢复
+
+public static class Target
+{
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.NoOptimization)]
+    public static int Calculate(int value)
+    {
+        int result = value;
+        for (int index = 0; index < 5; index++) result++;
+        return result;
+    }
+}
+```
+
+对于引用类型实例方法，替换委托必须显式接收第一个 `this` 参数。例如 `int Player.GetScore(int bonus)` 对应 `Func<Player, int, int>`。替换返回类型、参数类型和 `ref/out` 必须与目标严格一致。非泛型的具名委托也可以使用。
+
+非托管函数需声明与原函数一致的 ABI；下面片段中的 `functionAddress` 是调用方取得的有效函数入口：
+
+```csharp
+NativeFunction replacement = value => value + 100;
+using var hook = Seam.HookUnManaged(functionAddress, replacement, out nint originalAddress);
+NativeFunction original = hook.GetOriginal<NativeFunction>();
+Console.WriteLine(original(5));
+
+[UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+delegate int NativeFunction(int value);
+```
+
+委托类型需要 `using System.Runtime.InteropServices;`。不要将 `Func<>`/`Action<>` 用于非托管入口；使用标有 `UnmanagedFunctionPointer` 的非泛型具名委托。调用方负责参数宽度、结构体布局、字符编码和调用约定，异常不能穿过非托管边界。
+
+## 平台与架构
+
+默认依据当前**进程**自动识别平台和指令集。可以全局配置，也可以在每次安装时传入独立选项：
+
+```csharp
+Console.WriteLine(Seam.CurrentPlatform);
+Console.WriteLine(Seam.CurrentArchitecture);
+
+Seam.Configure(new SeamOptions
+{
+    Platform = SeamPlatform.Windows,
+    Architecture = SeamArchitecture.X64
+});
+
+// 恢复自动检测：
+Seam.Configure(new SeamOptions());
+```
+
+手动选择必须与实际进程一致。例如，Windows ARM64 上的 x64 进程应选择 X64。库会拒绝与当前进程不匹配的选项；不提供跨进程 Hook 或指令集模拟。
+
+| 系统后端 | 指令集范围 | 内存操作 |
+| --- | --- | --- |
+| Windows | x86 / x64 / ARM64 | VirtualAlloc / VirtualProtect / FlushInstructionCache |
+| Linux glibc、musl | x86 / x64 / ARM64 | mmap / mprotect；ARM64 缓存同步代码 |
+| Android | x86 / x64 / ARM64 | libc mmap / mprotect；ARM64 缓存同步代码 |
+| macOS | x64 / ARM64 | mmap / Mach 页信息 / sys_icache_invalidate |
+
+以上为实现范围，运行时本身仍须支持所选系统/架构。**已在 Windows x64 和 WSL Ubuntu 24.04 Linux x64、.NET 10.0.14 上实际执行测试；Android、macOS、musl Linux、x86 和 ARM64 实际执行尚未验证。** ARM64 与 x86/x64 指令迁移另有不依赖目标 CPU 执行的测试向量。
+
+## 生命周期与调用条件
+
+- 返回的 `SeamHook` 实现 `IDisposable`。释放时校验入口仍是本库写入的内容，再恢复原字节并释放 trampoline。重复释放允许。
+- 活跃 Hook 由内部注册表持有，确保替换委托、托管桥接方法和目标方法不会因 GC 提前消失。忽略返回值会让 Hook 保持安装；应主动保存并释放句柄。
+- `orig`、`OriginalAddress` 和 `GetOriginal<TDelegate>()` 返回的入口只在句柄有效期间可用。释放后继续调用会访问已释放内存。
+- 安装、卸载和释放时，调用方必须让所有可能执行目标函数或原函数 trampoline 的线程暂停/退出这些代码区。入口修改需要多条写入，内部锁只防止多个安装操作相互干扰，不能保证正在执行目标的线程安全。
+- 同一入口或重叠入口不允许重复安装。其他工具修改已安装的入口后，本库拒绝卸载以避免覆盖对方的补丁。
+- 分配 trampoline 时先写 RW 内存再设为 RX；修改现有页后恢复每段页的原保护，并刷新指令缓存。若安装失败会尝试回滚；回滚也失败时保留仍可能被引用的内存和委托，并抛出聚合异常。
+
+## 支持边界
+
+- **托管 Hook 需要 JIT 和 Reflection.Emit。** NativeAOT、Mono full-AOT 和 Android 的 AOT-only 托管方法不能使用 `HookManaged`。Android Mono JIT 的具体入口和动态代码策略仍需设备验证。
+- 已经内联到调用者的方法不会被入口 Hook 拦截。建议目标使用 `NoInlining`，并在调用者编译之前安装。`NoOptimization` 可让演示方法保留较长序言，但不能代替 `NoInlining`。
+- 只支持非泛型托管方法。拒绝泛型方法、泛型声明类型、值类型实例方法、实例方法按值返回结构体、P/Invoke、`UnmanagedCallersOnly`、runtime/internal-call、synchronized 和 varargs 方法。虚方法 Hook 针对所选实现体；派生类重写有独立入口。
+- 不接入 profiler/ReJIT，也不跟踪 Hot Reload 和运行时代码版本替换。ReadyToRun、特殊 runtime thunk、混淆壳以及版本变化后的入口需独立验证。
+- trampoline 没有注册操作系统 unwind 信息或 CoreCLR GC 信息。托管被迁移序言中如果包含函数调用会拒绝安装。不要在 trampoline 执行期间依赖异常展开、异步栈遍历或平台原生异常传播；任意函数序言并非都能安全迁移。
+- x86 需要至少 5 字节完整指令；x64 需要 14 字节；ARM64 需要 16 字节（以 PACIASP/PACIBSP 隐式 landing pad 开头时，需要 20 字节以保留 BTI 语义）。遇到过短函数、无法迁移的 PC 相关序列或提前终止的序言会明确拒绝。指令解码不能代替符号提供的完整函数长度证明，调用方必须传入真实入口。
+- x64 trampoline 必须位于目标 ±2 GiB 内，ARM64 必须位于 ±128 MiB 内；地址空间不足会失败。ARM64 远距离 SIMD/零寄存器/预取 literal 若无法在 ±1 MiB 内保持寻址，会拒绝。
+- 保留入口 ENDBR/BTI，并为 trampoline 添加相应 landing pad。**不承诺完整的 CET/CFG/BTI 策略兼容性**；替换入口和宿主仍需满足系统控制流策略。
+- ARM64 支持普通 ARMv8-A A64 序言，传统 PACIASP/AUTIASP 仅限 PACM=0。不支持 arm64e 签名函数指针认证、依赖 PC 的新 PAC 指令或完整 SME 指令集。
+- macOS Hardened Runtime、代码签名和 MAP_JIT 策略、Android SELinux 或禁用动态代码的进程可能拒绝写代码或建立 RX 映射。后端会抛出异常，不会绕过系统策略。
+
+## 构建与验证
+
+```bash
+dotnet build Seam.slnx
+dotnet test tests/Seam.Tests/Seam.Tests.csproj
+dotnet run --project samples/Seam.Sample/Seam.Sample.csproj
+```
+
+示例会输出 `Before: 13`、`Hooked: 113`、`Original: 13` 和 `Restored: 13`。测试包括指令重定位、托管入口解析、托管静态/实例替换、非托管原函数回调、GC 后委托存活、入口 landing pad 保留以及卸载恢复。
+
+最终 Release 构建在 Windows x64 与 WSL Linux x64 上各通过 **67 项测试**，两个系统的示例均得到上述输出。Android/macOS/ARM64 的实际执行需要相应设备继续验证。
+
+生成本地 NuGet 包：
+
+```bash
+dotnet pack Seam.csproj -c Release -o artifacts/packages
+```
+
+NuGet 包依赖 Iced，部署时应通过 NuGet 恢复传递依赖；直接引用 DLL 时需一并分发 `Iced.dll`。
