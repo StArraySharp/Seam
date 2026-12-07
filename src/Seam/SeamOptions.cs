@@ -22,6 +22,7 @@ public sealed record SeamOptions
 {
     public SeamPlatform Platform { get; init; } = SeamPlatform.Auto;
     public SeamArchitecture Architecture { get; init; } = SeamArchitecture.Auto;
+    public ISeamPatchCoordinator? PatchCoordinator { get; init; }
 
     /// <summary>
     /// Opts into managed hooks when CoreCLR tiered compilation has not been disabled.

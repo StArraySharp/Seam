@@ -13,6 +13,32 @@ internal static class X86Architecture
 {
     private const int MaximumPrologueLength = 64;
     private const int EndBranchLength = 4;
+    public const int RelativeJumpSize = 5;
+
+    /// <summary>
+    /// Creates the short entry jump used with a nearby relay. The x64 relay must
+    /// be reachable by a signed rel32 displacement; x86 rel32 wraps naturally.
+    /// </summary>
+    public static byte[] CreateRelativeJump(nint from, nint to, InstructionSet architecture)
+    {
+        if (architecture is not (InstructionSet.X86 or InstructionSet.X64))
+            throw new ArgumentOutOfRangeException(nameof(architecture), architecture, "Expected x86 or x64.");
+
+        var result = new byte[RelativeJumpSize];
+        result[0] = 0xE9;
+        if (architecture == InstructionSet.X86)
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(result.AsSpan(1), unchecked((uint)to - (uint)from - RelativeJumpSize));
+        }
+        else
+        {
+            Int128 displacement = (Int128)(long)to - (long)from - RelativeJumpSize;
+            if (displacement < int.MinValue || displacement > int.MaxValue)
+                throw new NotSupportedException("The x64 relay is outside the entry jump's signed 32-bit displacement range.");
+            BinaryPrimitives.WriteInt32LittleEndian(result.AsSpan(1), (int)displacement);
+        }
+        return result;
+    }
 
     public static int JumpSize(InstructionSet architecture) => architecture switch
     {

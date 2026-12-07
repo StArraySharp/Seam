@@ -21,31 +21,36 @@ public sealed class HookIntegrationTests
     {
         var environment = RuntimeEnvironment.Detect();
         using var memory = new NativeMemory(environment.Platform, environment.Architecture);
+        using var coordinator = new SeamCooperativeCoordinator(TimeSpan.FromSeconds(5));
+        var options = new SeamOptions { PatchCoordinator = coordinator };
         nint address = memory.Allocate(4096);
         memory.Write(address, NativeCode(environment));
         memory.SealExecutable(address, 4096);
         var target = Marshal.GetDelegateForFunctionPointer<NativeUnary>(address);
-        Assert.Equal(12, target(5));
+        using (coordinator.EnterExecution()) Assert.Equal(12, target(5));
 
         NativeUnary? original = null;
         NativeUnary replacement = value => original!(value) * 3;
-        var hook = Seam.HookUnManaged(address, replacement, out nint pointer);
+        var hook = Seam.HookUnManaged(address, replacement, out nint pointer, options);
         try
         {
             original = hook.GetOriginal<NativeUnary>();
             Assert.Equal(pointer, hook.OriginalAddress);
-            Assert.Equal(12, original(5));
-            Assert.Equal(36, target(5));
+            using (coordinator.EnterExecution())
+            {
+                Assert.Equal(12, original(5));
+                Assert.Equal(36, target(5));
+            }
             GC.Collect();
             GC.WaitForPendingFinalizers();
-            Assert.Equal(39, target(6));
-            Assert.Throws<InvalidOperationException>(() => Seam.HookUnManaged(address, replacement, out _));
+            using (coordinator.EnterExecution()) Assert.Equal(39, target(6));
+            Assert.Throws<InvalidOperationException>(() => Seam.PrepareUnManaged(address, replacement, out _, options));
         }
         finally
         {
-            hook.Dispose();
+            hook.Release();
         }
-        Assert.Equal(12, target(5));
+        using (coordinator.EnterExecution()) Assert.Equal(12, target(5));
         Assert.False(hook.IsInstalled);
         hook.Dispose();
         Assert.Throws<ObjectDisposedException>(() => hook.GetOriginal<NativeUnary>());
@@ -55,37 +60,45 @@ public sealed class HookIntegrationTests
     public void ManagedStaticHookSupportsClosureAndOriginal()
     {
         var method = typeof(HookIntegrationTests).GetMethod(nameof(ManagedTarget), BindingFlags.Static | BindingFlags.NonPublic)!;
-        Assert.Equal(13, ManagedTarget(5));
+        using var coordinator = new SeamCooperativeCoordinator(TimeSpan.FromSeconds(5));
+        var options = new SeamOptions { PatchCoordinator = coordinator };
+        using (coordinator.EnterExecution()) Assert.Equal(13, ManagedTarget(5));
         Func<int, int> original = null!;
         int extra = 100;
         Func<int, int> replacement = value => original!(value) + extra;
-        using (var hook = Seam.HookManaged(method, replacement, out original))
+        var hook = Seam.HookManaged(method, replacement, out original, options);
+        try
         {
-            Assert.Equal(113, ManagedTarget(5));
+            using (coordinator.EnterExecution()) Assert.Equal(113, ManagedTarget(5));
             Assert.Equal(13, original(5));
             extra = 200;
-            Assert.Equal(213, ManagedTarget(5));
+            using (coordinator.EnterExecution()) Assert.Equal(213, ManagedTarget(5));
             GC.Collect();
             GC.WaitForPendingFinalizers();
-            Assert.Equal(215, ManagedTarget(6));
+            using (coordinator.EnterExecution()) Assert.Equal(215, ManagedTarget(6));
         }
-        Assert.Equal(13, ManagedTarget(5));
+        finally { hook.Release(); }
+        using (coordinator.EnterExecution()) Assert.Equal(13, ManagedTarget(5));
     }
 
     [Fact]
     public void ManagedReferenceInstanceTakesExplicitThis()
     {
         var method = typeof(Counter).GetMethod(nameof(Counter.Compute))!;
+        using var coordinator = new SeamCooperativeCoordinator(TimeSpan.FromSeconds(5));
+        var options = new SeamOptions { PatchCoordinator = coordinator };
         var counter = new Counter(9);
-        Assert.Equal(17, counter.Compute(5));
+        using (coordinator.EnterExecution()) Assert.Equal(17, counter.Compute(5));
         Func<Counter, int, int> original = null!;
         Func<Counter, int, int> replacement = (self, value) => original!(self, value) + 50;
-        using (Seam.HookManaged(method, replacement, out original))
+        var hook = Seam.HookManaged(method, replacement, out original, options);
+        try
         {
-            Assert.Equal(67, counter.Compute(5));
+            using (coordinator.EnterExecution()) Assert.Equal(67, counter.Compute(5));
             Assert.Equal(17, original(counter, 5));
         }
-        Assert.Equal(17, counter.Compute(5));
+        finally { hook.Release(); }
+        using (coordinator.EnterExecution()) Assert.Equal(17, counter.Compute(5));
     }
 
     [Fact]
@@ -93,72 +106,86 @@ public sealed class HookIntegrationTests
     {
         var method = typeof(Counter).GetMethod(nameof(Counter.Compute))!;
         Func<int, int> invalid = value => value;
-        Assert.Throws<ArgumentException>(() => Seam.HookManaged<Func<int, int>>(method, invalid, out _));
-        Assert.Equal(13, ManagedTarget(5));
+        using var coordinator = new SeamCooperativeCoordinator(TimeSpan.FromSeconds(5));
+        Assert.Throws<ArgumentException>(() => Seam.PrepareManaged<Func<int, int>>(method, invalid, out _, new SeamOptions { PatchCoordinator = coordinator }));
+        using (coordinator.EnterExecution()) Assert.Equal(13, ManagedTarget(5));
     }
 
     [Fact]
     public void ManagedDuplicateAndSelfReplacementsAreRejected()
     {
         var method = typeof(HookIntegrationTests).GetMethod(nameof(ManagedTarget), BindingFlags.Static | BindingFlags.NonPublic)!;
+        using var coordinator = new SeamCooperativeCoordinator(TimeSpan.FromSeconds(5));
+        var options = new SeamOptions { PatchCoordinator = coordinator };
         Func<int, int> self = ManagedTarget;
-        Assert.Throws<ArgumentException>(() => Seam.HookManaged<Func<int, int>>(method, self, out _));
+        Assert.Throws<ArgumentException>(() => Seam.HookManaged<Func<int, int>>(method, self, out _, options));
         Func<int, int> replacement = value => value + 70;
-        using (Seam.HookManaged<Func<int, int>>(method, replacement, out _))
+        var hook = Seam.HookManaged<Func<int, int>>(method, replacement, out _, options);
+        try
         {
-            Assert.Throws<InvalidOperationException>(() => Seam.HookManaged<Func<int, int>>(method, replacement, out _));
-            Assert.Equal(75, ManagedTarget(5));
+            Assert.Throws<InvalidOperationException>(() => Seam.PrepareManaged<Func<int, int>>(method, replacement, out _, options));
+            using (coordinator.EnterExecution()) Assert.Equal(75, ManagedTarget(5));
         }
-        Assert.Equal(13, ManagedTarget(5));
+        finally { hook.Release(); }
+        using (coordinator.EnterExecution()) Assert.Equal(13, ManagedTarget(5));
     }
 
     [Fact]
     public void ManagedReferenceSignatureSurvivesGcInsideOriginalBody()
     {
         var method = typeof(HookIntegrationTests).GetMethod(nameof(ReferenceTarget), BindingFlags.Static | BindingFlags.NonPublic)!;
+        using var coordinator = new SeamCooperativeCoordinator(TimeSpan.FromSeconds(5));
+        var options = new SeamOptions { PatchCoordinator = coordinator };
         Func<object, string> original = null!;
         Func<object, string> replacement = value => "hook:" + original(value);
-        using (Seam.HookManaged(method, replacement, out original))
+        var hook = Seam.HookManaged(method, replacement, out original, options);
+        try
         {
-            Assert.Equal("hook:42", ReferenceTarget(42));
+            using (coordinator.EnterExecution()) Assert.Equal("hook:42", ReferenceTarget(42));
             Assert.Equal("43", original(43));
         }
-        Assert.Equal("44", ReferenceTarget(44));
+        finally { hook.Release(); }
+        using (coordinator.EnterExecution()) Assert.Equal("44", ReferenceTarget(44));
     }
 
     [Fact]
-    public void DisposeRejectsExternalPatchThenAllowsSafeRetry()
+    public void ReleaseRejectsExternalPatchThenAllowsSafeRetry()
     {
         var environment = RuntimeEnvironment.Detect();
         using var memory = new NativeMemory(environment.Platform, environment.Architecture);
+        using var coordinator = new SeamCooperativeCoordinator(TimeSpan.FromSeconds(5));
+        var options = new SeamOptions { PatchCoordinator = coordinator };
         nint address = memory.Allocate(4096);
         memory.Write(address, NativeCode(environment));
         memory.SealExecutable(address, 4096);
         NativeUnary replacement = value => value;
-        var hook = Seam.HookUnManaged(address, replacement, out _);
+        var hook = Seam.HookUnManaged(address, replacement, out _, options);
         byte[] installed = memory.Read(hook.PatchAddress, hook.OverwriteLength);
         try
         {
             byte[] changed = (byte[])installed.Clone();
             changed[^1] ^= 1; // Never execute this deliberately modified entry.
             memory.Write(hook.PatchAddress, changed);
-            Assert.Throws<InvalidOperationException>(() => hook.Dispose());
+            // Dispose only disables the route. Release owns entry restoration and
+            // therefore detects an out-of-band modification before changing code.
+            Assert.Throws<InvalidOperationException>(() => hook.Release());
             Assert.True(hook.IsInstalled);
+            Assert.False(hook.IsEnabled);
         }
         finally
         {
             memory.Write(hook.PatchAddress, installed);
-            hook.Dispose();
+            hook.Release();
         }
-        Assert.Equal(12, Marshal.GetDelegateForFunctionPointer<NativeUnary>(address)(5));
+        using (coordinator.EnterExecution()) Assert.Equal(12, Marshal.GetDelegateForFunctionPointer<NativeUnary>(address)(5));
     }
 
     [Fact]
     public void InvalidPointersAndForeignArchitectureAreRejected()
     {
         NativeUnary replacement = value => value;
-        Assert.Throws<ArgumentNullException>(() => Seam.HookUnManaged(0, replacement, out _));
-        Assert.ThrowsAny<Exception>(() => Seam.HookUnManaged(1, replacement, out _));
+        Assert.Throws<ArgumentNullException>(() => Seam.PrepareUnManaged(0, replacement, out _));
+        Assert.ThrowsAny<Exception>(() => Seam.PrepareUnManaged(1, replacement, out _));
         var foreign = Seam.CurrentArchitecture == SeamArchitecture.X86 ? SeamArchitecture.Arm64 : SeamArchitecture.X86;
         Assert.Throws<PlatformNotSupportedException>(() => Seam.Configure(new() { Architecture = foreign }));
     }
@@ -168,6 +195,8 @@ public sealed class HookIntegrationTests
     {
         var environment = RuntimeEnvironment.Detect();
         using var memory = new NativeMemory(environment.Platform, environment.Architecture);
+        using var coordinator = new SeamCooperativeCoordinator(TimeSpan.FromSeconds(5));
+        var options = new SeamOptions { PatchCoordinator = coordinator };
         nint address = memory.Allocate(4096);
         byte[] body = NativeCode(environment);
         byte[] code = new byte[body.Length + 4];
@@ -179,12 +208,14 @@ public sealed class HookIntegrationTests
         memory.Write(address, code);
         memory.SealExecutable(address, 4096);
         NativeUnary replacement = value => value + 90;
-        using (var hook = Seam.HookUnManaged(address, replacement, out _))
+        var hook = Seam.HookUnManaged(address, replacement, out _, options);
+        try
         {
             Assert.Equal(address + 4, hook.PatchAddress);
             Assert.Equal(code[..4], memory.Read(address, 4));
-            Assert.Equal(95, Marshal.GetDelegateForFunctionPointer<NativeUnary>(address)(5));
+            using (coordinator.EnterExecution()) Assert.Equal(95, Marshal.GetDelegateForFunctionPointer<NativeUnary>(address)(5));
         }
+        finally { hook.Release(); }
     }
 
     private static byte[] NativeCode(RuntimeEnvironment environment)

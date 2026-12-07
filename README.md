@@ -3,15 +3,30 @@
 .NET 10 函数 Hook 类库。库和指令重定位逻辑均使用 C#；x86/x64 解码使用纯托管的 [Iced 1.21.0](https://github.com/icedland/iced)。不需要编译或分发额外的 C/C++ 动态库，页保护、内存映射和指令缓存操作通过 P/Invoke 调用操作系统。
 
 ```csharp
-SeamHook HookManaged(MethodInfo method, Delegate replace, out Delegate orig,
+SeamHook PrepareManaged(MethodInfo method, Delegate replace, out Delegate orig,
     SeamOptions? options = null);
 
-SeamHook HookManaged<TDelegate>(MethodInfo method, TDelegate replace,
+SeamHook PrepareManaged<TDelegate>(MethodInfo method, TDelegate replace,
     out TDelegate orig, SeamOptions? options = null) where TDelegate : Delegate;
 
+SeamHook PrepareUnManaged(nint method, Delegate replace, out nint orig,
+    SeamOptions? options = null);
+
+SeamHook HookManaged(MethodInfo method, Delegate replace, out Delegate orig,
+    SeamOptions? options = null);
+SeamHook HookManaged<TDelegate>(MethodInfo method, TDelegate replace,
+    out TDelegate orig, SeamOptions? options = null) where TDelegate : Delegate;
 SeamHook HookUnManaged(nint method, Delegate replace, out nint orig,
     SeamOptions? options = null);
+
+void SeamHook.Enable(ISeamPatchCoordinator? coordinator = null);
+void SeamHook.Disable();
+IDisposable SeamHook.Quiesce(ISeamPatchCoordinator? coordinator = null);
+void SeamHook.Release(ISeamPatchCoordinator? coordinator = null);
+void SeamHook.Dispose(); // 仅禁用路由，不恢复入口或释放资源
 ```
+
+`HookManaged` / `HookUnManaged` 是 Prepare 加首次 `Enable()` 的便利重载；它们同样需要提供配置好的协调器。需要先发布回调依赖时，使用 `Prepare...` 和 `Enable()` 分开操作。
 
 ## 使用
 
@@ -37,16 +52,37 @@ dotnet add package StArray.Seam --version 1.0.0
 using System.Reflection;
 using System.Runtime.CompilerServices;
 
+using var coordinator = new SeamCooperativeCoordinator();
+var options = new SeamOptions { PatchCoordinator = coordinator };
+
 Func<int, int> original = null!;
 Func<int, int> replacement = value => original(value) + 100;
 MethodInfo method = typeof(Target).GetMethod(nameof(Target.Calculate))!;
 
-using (var hook = Seam.HookManaged(method, replacement, out original))
+// Prepare 不修改目标入口，因此可以先保存 original 和其他回调状态。
+var hook = Seam.PrepareManaged(method, replacement, out original, options);
+try
 {
-    Console.WriteLine(Target.Calculate(5)); // 110
-    Console.WriteLine(original(5));         // 10
+    hook.Enable();
+    using (coordinator.EnterExecution())
+    {
+        Console.WriteLine(Target.Calculate(5)); // 110
+        Console.WriteLine(original(5));         // 10
+    }
+
+    hook.Disable(); // 原子切回 original；已开始的 replacement 仍可能在运行。
+    using (coordinator.EnterExecution())
+        Console.WriteLine(Target.Calculate(5)); // 10
+
+    // 排空所有登记调用。生产宿主还必须阻止新的外部调用源。
+    using (hook.Quiesce()) { }
+    hook.Release(); // 恢复入口并释放常驻 relay/trampoline。
 }
-Console.WriteLine(Target.Calculate(5));     // 10，已恢复
+finally
+{
+    if (!hook.IsReleased)
+        hook.Release();
+}
 
 public static class Target
 {
@@ -65,10 +101,22 @@ public static class Target
 非托管函数需声明与原函数一致的 ABI；下面片段中的 `functionAddress` 是调用方取得的有效函数入口：
 
 ```csharp
+using System.Runtime.InteropServices;
+
 NativeFunction replacement = value => value + 100;
-using var hook = Seam.HookUnManaged(functionAddress, replacement, out nint originalAddress);
+using var coordinator = new SeamCooperativeCoordinator();
+var options = new SeamOptions { PatchCoordinator = coordinator };
+var hook = Seam.PrepareUnManaged(functionAddress, replacement, out nint originalAddress, options);
 NativeFunction original = hook.GetOriginal<NativeFunction>();
-Console.WriteLine(original(5));
+hook.Enable();
+using (coordinator.EnterExecution())
+{
+    Console.WriteLine(Marshal.GetDelegateForFunctionPointer<NativeFunction>(functionAddress)(5));
+    Console.WriteLine(original(5));
+}
+hook.Disable();
+using (hook.Quiesce()) { }
+hook.Release();
 
 [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
 delegate int NativeFunction(int value);
@@ -107,10 +155,15 @@ Seam.Configure(new SeamOptions());
 
 ## 生命周期与调用条件
 
-- 返回的 `SeamHook` 实现 `IDisposable`。释放时校验入口仍是本库写入的内容，再恢复原字节并释放 trampoline。重复释放允许。
-- 活跃 Hook 由内部注册表持有，确保替换委托、托管桥接方法和目标方法不会因 GC 提前消失。忽略返回值会让 Hook 保持安装；应主动保存并释放句柄。
-- `orig`、`OriginalAddress` 和 `GetOriginal<TDelegate>()` 返回的入口只在句柄有效期间可用。释放后继续调用会访问已释放内存。
-- 安装、卸载和释放时，调用方必须让所有可能执行目标函数或原函数 trampoline 的线程暂停/退出这些代码区。入口修改需要多条写入，内部锁只防止多个安装操作相互干扰，不能保证正在执行目标的线程安全。
+- `PrepareManaged` / `PrepareUnManaged` 创建已准备但未安装入口的 `SeamHook`，可提前取得 original 并发布 dispatcher 状态。先发布所有回调依赖，再调用 `Enable()`。
+- 首次 `Enable()` 修改入口前需要 `SeamOptions.PatchCoordinator`。默认没有协调器，因而可以 Prepare，但首次 Enable、`Quiesce()` 和 `Release()` 会明确失败。`HookManaged` / `HookUnManaged` 是 Prepare 加 Enable 的便利方法，必须传入配置了协调器的选项。
+- 使用 `SeamCooperativeCoordinator` 时，每个可能调用目标、relay 或 original trampoline 的路径都必须在同一个协调器上包围 `EnterExecution()`。没有登记的原生、图形驱动或系统线程不受保护；此类宿主必须提供真正覆盖这些线程的 `ISeamPatchCoordinator`。
+- 安装后的 `Enable()` / `Disable()` 只通过原子路由槽切换 replacement/original，不再改写入口机器码。`Disable()` 不等待已选取 replacement 的既有调用退出，不可据此立刻释放 replacement 的业务状态。
+- `Dispose()` 等同 `Disable()`：只切回 original，保留 prepared/已安装入口、relay、trampoline、委托及注册表项，可再次 Enable。它不恢复原入口，也不释放常驻资源。
+- `Quiesce()` 先 Disable，再取得协调器排他 scope。其返回的 `IDisposable` 在释放前阻止新的已登记执行，并等待现有已登记执行退出；必须在同一线程释放，不能跨 `await`。离开 Quiesce 后如需 Release，宿主还须继续阻止新的外部调用。
+- `Release()` 需要协调器排他 scope，恢复原入口并释放 relay/trampoline。成功后 `orig`、`OriginalAddress` 和 `GetOriginal<TDelegate>()` 返回的入口全部失效。
+- 活跃注册表持有 Hook 相关委托和目标方法，`ActiveHookCount` 只统计已安装入口，`RetainedHookCount` 还包括 prepared 和 disabled 句柄。保存句柄并显式 Release，避免进程生命周期内无意累积保留项。
+- 入口修改仍是多字节写入。协调器必须覆盖所有可能执行目标、relay 或 trampoline 的线程；普通互斥锁、业务 dispatcher 的回调计数或仅停托管线程均不能证明原生入口安全。
 - 同一入口或重叠入口不允许重复安装。其他工具修改已安装的入口后，本库拒绝卸载以避免覆盖对方的补丁。
 - 分配 trampoline 时先写 RW 内存再设为 RX；修改现有页后恢复每段页的原保护，并刷新指令缓存。若安装失败会尝试回滚；回滚也失败时保留仍可能被引用的内存和委托，并抛出聚合异常。
 
@@ -135,9 +188,9 @@ dotnet test tests/Seam.Tests/Seam.Tests.csproj
 dotnet run --project samples/Seam.Sample/Seam.Sample.csproj
 ```
 
-示例会输出 `Before: 13`、`Hooked: 113`、`Original: 13` 和 `Restored: 13`。测试包括指令重定位、托管入口解析、托管静态/实例替换、非托管原函数回调、GC 后委托存活、入口 landing pad 保留以及卸载恢复。
+示例依次展示原始值、启用替换、禁用路由、`Dispose()` 后仍保留的原入口和显式 `Release()` 后的原始值。测试包括指令重定位、托管入口解析、托管静态/实例替换、非托管原函数回调、GC 后委托存活、入口 landing pad 保留以及卸载恢复。
 
-最终 Release 构建在 Windows x64 与 WSL Linux x64 上各通过 **67 项测试**，两个系统的示例均得到上述输出。Android/macOS/ARM64 的实际执行需要相应设备继续验证。
+Release 构建和测试结果请以当前提交对应的 CI 为准。Windows x64 与 WSL Linux x64 已有实际执行验证；Android/macOS/ARM64 的设备执行仍需相应环境验证。
 
 生成本地 NuGet 包：
 

@@ -28,6 +28,57 @@ public sealed class X86RelocationTests
     }
 
     [Fact]
+    public void X64RelativeEntryJumpUsesFiveBytesAndPreservesTarget()
+    {
+        byte[] jump = X86Architecture.CreateRelativeJump((nint)Source, (nint)Destination, InstructionSet.X64);
+        Assert.Equal(X86Architecture.RelativeJumpSize, jump.Length);
+        Instruction instruction = Decoder.Create(64, jump, (ulong)Source).Decode();
+        Assert.Equal(Code.Jmp_rel32_64, instruction.Code);
+        Assert.Equal((ulong)Destination, instruction.NearBranchTarget);
+    }
+
+    [Fact]
+    public void X64RelativeJumpRejectsOutOfRangeRelay()
+    {
+        if (IntPtr.Size != 8) return;
+        nint far = unchecked((nint)(Source + 5L + int.MaxValue + 1L));
+        Assert.Throws<NotSupportedException>(() =>
+            X86Architecture.CreateRelativeJump((nint)Source, far, InstructionSet.X64));
+    }
+
+    [Theory]
+    [InlineData(int.MinValue)]
+    [InlineData(int.MaxValue)]
+    public void X64RelativeJumpAcceptsBothSignedDisplacementBoundaries(int displacement)
+    {
+        if (IntPtr.Size != 8) return;
+        long source = 0x200000000;
+        long destination = source + 5 + displacement;
+        byte[] jump = X86Architecture.CreateRelativeJump((nint)source, (nint)destination, InstructionSet.X64);
+        Assert.Equal(displacement, BinaryPrimitives.ReadInt32LittleEndian(jump.AsSpan(1)));
+    }
+
+    [Fact]
+    public void X86RelativeEntryJumpWrapsAtTheAddressSpaceBoundary()
+    {
+        byte[] jump = X86Architecture.CreateRelativeJump(unchecked((nint)(int)0xFFFFFFF0), (nint)0x20, InstructionSet.X86);
+        Assert.Equal(5, jump.Length);
+        Assert.Equal(0x2Bu, BinaryPrimitives.ReadUInt32LittleEndian(jump.AsSpan(1)));
+    }
+
+    [Fact]
+    public void FiveByteBodyRelocatesWithoutNopPadding()
+    {
+        byte[] body = [0xB8, 42, 0, 0, 0, 0xC3]; // mov eax,42; ret
+        var result = X86Architecture.Relocate(body, (nint)Source, (nint)Destination, 5, InstructionSet.X64);
+        Assert.Equal(5, result.OverwriteLength);
+        Decoder decoder = Decoder.Create(64, result.Code, (ulong)Destination);
+        decoder.Decode(); // ENDBR64
+        Assert.Equal(42u, decoder.Decode().Immediate32);
+        Assert.Equal((ulong)(Source + 5), decoder.Decode().NearBranchTarget);
+    }
+
+    [Fact]
     public void RipRelativeLoadRetainsItsOriginalMemoryAddress()
     {
         byte[] source = Nops(32);

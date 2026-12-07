@@ -12,6 +12,7 @@ internal sealed unsafe class NativeMemory : IDisposable
     private readonly RuntimePlatform _platform;
     private readonly InstructionSet _architecture;
     private readonly Dictionary<nint, int> _allocations = new();
+    private readonly List<ExecutableRegion> _executableRegions = [];
     private readonly object _gate = new();
     private static readonly Lazy<LinuxLibC> LinuxRuntime = new(() => new LinuxLibC());
     private readonly int _allocationGranularity;
@@ -103,6 +104,7 @@ internal sealed unsafe class NativeMemory : IDisposable
                 throw new ArgumentOutOfRangeException(nameof(size));
             ReleaseMapping(address, length);
             _allocations.Remove(address);
+            _executableRegions.RemoveAll(region => region.Allocation == address);
             if (_cacheHelper == address)
                 _cacheHelper = 0;
         }
@@ -140,6 +142,77 @@ internal sealed unsafe class NativeMemory : IDisposable
             }
         }
         return bytes;
+    }
+
+    /// <summary>
+    /// Reads at most <paramref name="maximumCount"/> bytes without crossing an unreadable
+    /// mapping. The operating system still validates the final copy against concurrent unmaps.
+    /// </summary>
+    public byte[] ReadAvailable(nint address, int maximumCount)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentOutOfRangeException.ThrowIfNegative(maximumCount);
+        if (maximumCount == 0)
+            return [];
+        ValidateRange(address, maximumCount);
+        ulong cursor = Address(address);
+        int count = 0;
+        if (_platform is RuntimePlatform.Linux or RuntimePlatform.Android)
+        {
+            foreach (var mapping in ReadLinuxMaps())
+            {
+                if (mapping.End <= cursor)
+                    continue;
+                if (mapping.Start > cursor || (mapping.Protection & ProtRead) == 0)
+                    break;
+                int available = (int)Math.Min((ulong)(maximumCount - count), mapping.End - cursor);
+                count += available;
+                cursor += (uint)available;
+                if (count == maximumCount)
+                    break;
+            }
+        }
+        else
+        {
+            while (count < maximumCount)
+            {
+                Mapping mapping;
+                try { mapping = QueryRegion(cursor); }
+                catch (InvalidOperationException) when (count > 0) { break; }
+                if (mapping.Start > cursor || mapping.End <= cursor || !IsReadable(mapping.Protection))
+                    break;
+                int available = (int)Math.Min((ulong)(maximumCount - count), mapping.End - cursor);
+                count += available;
+                cursor += (uint)available;
+            }
+        }
+        if (count == 0)
+            throw new InvalidOperationException($"Memory at 0x{Address(address):X} is not readable.");
+        return Read(address, count);
+    }
+
+    /// <summary>
+    /// Atomically changes a naturally aligned pointer in an owned, unsealed data page.
+    /// The allocation must not be protected or unmapped outside this allocator.
+    /// The exchange performs no protection changes or instruction-cache operations.
+    /// </summary>
+    public nint ExchangePointer(nint address, nint value)
+    {
+        lock (_gate)
+        {
+            ValidateWritablePointer(address);
+            return Interlocked.Exchange(ref *(nint*)address, value);
+        }
+    }
+
+    /// <summary>Acquires a naturally aligned pointer from an owned, unsealed data page.</summary>
+    public nint ReadPointer(nint address)
+    {
+        lock (_gate)
+        {
+            ValidateWritablePointer(address);
+            return Volatile.Read(ref *(nint*)address);
+        }
     }
 
     public void Write(nint address, ReadOnlySpan<byte> data)
@@ -201,10 +274,17 @@ internal sealed unsafe class NativeMemory : IDisposable
     public void SealExecutable(nint address, int size)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(size);
+        if ((Address(address) & ((ulong)PageSize - 1)) != 0)
+            throw new ArgumentException("An executable range must start at a page boundary.", nameof(address));
+        int length = AlignSize(size);
         lock (_gate)
         {
-            if (!_allocations.TryGetValue(address, out int length) || size <= 0 || size > length)
-                throw new ArgumentException("Only an owned allocation can be made executable.", nameof(address));
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            nint allocation = FindOwnedAllocation(address, length);
+            // Reserve the bookkeeping before making any page executable. A failed native
+            // protection/flush operation remains conservatively sealed to pointer exchanges.
+            _executableRegions.Add(new ExecutableRegion(allocation, address, length));
             if (_platform == RuntimePlatform.Windows)
             {
                 if (!VirtualProtect(address, (nuint)length, PageExecuteRead, out _))
@@ -256,6 +336,7 @@ internal sealed unsafe class NativeMemory : IDisposable
                 {
                     ReleaseMapping(allocation.Key, allocation.Value);
                     _allocations.Remove(allocation.Key);
+                    _executableRegions.RemoveAll(region => region.Allocation == allocation.Key);
                 }
                 catch (Exception error) { (errors ??= []).Add(error); }
             }
@@ -300,11 +381,14 @@ internal sealed unsafe class NativeMemory : IDisposable
             if (MProtect(mapping, (nuint)PageSize, ProtRead | ProtExec) != 0)
                 throw ExecutableMemoryError("Making the ARM64 cache synchronization routine executable");
             _allocations.Add(mapping, PageSize);
+            _executableRegions.Add(new ExecutableRegion(mapping, mapping, PageSize));
             _cacheHelper = mapping;
         }
         catch
         {
             ReleaseMapping(mapping, PageSize);
+            _allocations.Remove(mapping);
+            _executableRegions.RemoveAll(region => region.Allocation == mapping);
             throw;
         }
     }
@@ -571,6 +655,34 @@ internal sealed unsafe class NativeMemory : IDisposable
         return checked((int)AlignUp((ulong)size, (ulong)PageSize));
     }
 
+    private nint FindOwnedAllocation(nint address, int length)
+    {
+        ulong start = Address(address);
+        foreach (var allocation in _allocations)
+        {
+            ulong offset = unchecked(start - Address(allocation.Key));
+            if (offset <= (uint)allocation.Value && (ulong)length <= (uint)allocation.Value - offset)
+                return allocation.Key;
+        }
+        throw new ArgumentException("The complete range must belong to this memory allocator.", nameof(address));
+    }
+
+    private void ValidateWritablePointer(nint address)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if ((Address(address) & (uint)(IntPtr.Size - 1)) != 0)
+            throw new ArgumentException("The pointer slot must be naturally aligned.", nameof(address));
+        nint allocation = FindOwnedAllocation(address, IntPtr.Size);
+        ulong start = Address(address);
+        foreach (var region in _executableRegions)
+        {
+            if (region.Allocation != allocation)
+                continue;
+            if (start < Address(region.Address) + (uint)region.Length && Address(region.Address) < start + (uint)IntPtr.Size)
+                throw new InvalidOperationException("A pointer slot must remain in a writable data page, outside executable code pages.");
+        }
+    }
+
     private static void ValidateRange(nint address, int count)
     {
         if (address == 0)
@@ -593,6 +705,7 @@ internal sealed unsafe class NativeMemory : IDisposable
             : "The process security policy must permit anonymous executable mappings and temporary writes to code pages."));
 
     private readonly record struct ProtectionRegion(nint Address, nuint Size, uint Protection);
+    private readonly record struct ExecutableRegion(nint Allocation, nint Address, int Length);
     private readonly record struct Mapping(ulong Start, ulong End, uint Protection);
 
     // Loading the host C runtime directly supports both glibc and musl without
