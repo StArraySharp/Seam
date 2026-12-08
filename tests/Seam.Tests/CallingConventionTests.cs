@@ -122,7 +122,10 @@ public sealed class CallingConventionTests
             return Compose([0x00, 0x04, 0x00, 0x11], [0xC0, 0x03, 0x5F, 0xD6], 16, Arm64Nop); // add w0,w0,#1; ret
 
         if (IntPtr.Size == 8)
-            return Compose([0x8D, 0x41, 0x01], [0xC3], 14, [0x90]); // lea eax,[rcx+1]; ret
+        {
+            byte baseRegister = OperatingSystem.IsWindows() ? (byte)0x41 : (byte)0x47; // rcx vs SysV rdi
+            return Compose([0x8D, baseRegister, 0x01], [0xC3], 14, [0x90]);
+        }
 
         return convention switch
         {
