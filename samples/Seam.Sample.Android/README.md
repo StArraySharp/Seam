@@ -34,8 +34,10 @@ dotnet build -c Debug -t:Install
 
 | 测试 | 说明 |
 | --- | --- |
-| Native .so detour | 对 NDK 编译的 `libseamtest.so` 中 `seam_test_add` 安装/调用 original/释放 |
-| Native libc detour | 对 bionic `libc.so` 的 `atoi` 安装/调用 original/释放 |
+| Native .so detour（单参数） | 对 NDK 编译的 `libseamtest.so` 中 `seam_test_add` 安装/调用 original/释放 |
+| Native .so detour（10 参数） | `seam_test_mix(int, long, double, int×6, long)`：覆盖通用寄存器、浮点寄存器与栈传参 |
+| Native libc detour（1 参数） | 对 bionic `libc.so` 的 `atoi` 安装/调用 original/释放 |
+| Native libc detour（3 参数） | 对 `strtol(const char*, char**, int)` 安装/调用 original/释放 |
 | Managed static detour | 对 CoreCLR JIT 编译的静态方法安装托管 detour，覆盖 GC、Disable/Enable/Release |
 | Diagnostics | 统计目标地址 ±128 MB 范围内 `/proc/self/maps` 的映射与空洞 |
 
@@ -56,12 +58,14 @@ set ANDROID_NDK_HOME=D:\AndroidSDK\ndk\27.2.12479018
 
 ```
 PASS  Native .so detour (libseamtest.so)
-PASS  Native libc detour (atoi)
+PASS  Native .so detour (10 args, mixed types)
+PASS  Native libc detour (atoi, 1 arg)
+PASS  Native libc detour (strtol, 3 args)
 FAIL  Managed static detour (CoreCLR JIT)
-      Cannot allocate 8192 bytes within the Arm64 branch range of 0x76B82E79B0
+      Cannot allocate 8192 bytes within the Arm64 branch range of 0x76B87FA738
 
 Diagnostics
-  JIT target 0x76B8E022B0
+  JIT target 0x76B9312580
     255 of 256 MB mapped, gaps >= 8 KB: 0
   libc atoi  0x782D299D30
     247 of 256 MB mapped, gaps >= 8 KB: 1, largest gap 8935 KB
@@ -70,5 +74,6 @@ Diagnostics
 结论：
 
 - Android ARM64 **原生 detour 可用**。`libseamtest.so` 和 `libc.so` 的 `atoi` 都能完成安装、调用 original、释放并恢复入口，说明 `mmap`/`mprotect`、ARM64 重定位和缓存同步在 Android 12 上工作正常。
+- **多参数与混合类型 ABI 已验证**：10 参数函数同时覆盖 x0–x7 整数寄存器、d0 浮点寄存器、第 9/10 个参数的栈传参，以及 `long`/`double` 返回值；3 参数 `strtol` 覆盖指针与整数混合签名。替换函数调用 original 后所有参数和返回值都保持正确。
 - Android 上的 **托管 detour 当前受分配器限制**。ARM64 的 `B/BL` 只有 ±128 MB 范围，而 .NET 11 Android 的 CoreCLR 会在 JIT 代码周围保留巨大的代码堆地址空间：实测目标地址 ±128 MB 内 255/256 MB 已被映射，没有任何 ≥8 KB 的空洞，因此 `NativeMemory.Allocate(near:)` 无法放置 trampoline。
 - 这意味着要让 `HookManaged` 在 Android/CoreCLR 上工作，需要为入口补丁增加**远跳转**方案（例如用 `movz/movk` + `br` 覆盖 20 字节，或在 CoreCLR 代码堆内分配 relay），而不是依赖入口附近的 trampoline 分配。

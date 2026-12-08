@@ -17,6 +17,12 @@ internal static class SeamDeviceTests
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate int NativeAtoi([MarshalAs(UnmanagedType.LPUTF8Str)] string text);
 
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate long NativeMix(int a, long b, double c, int d, int e, int f, int g, int h, int i, long j);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate long NativeStrtol([MarshalAs(UnmanagedType.LPUTF8Str)] string text, nint endPointer, int radix);
+
     private static readonly StringBuilder Report = new();
     private static int _passed;
     private static int _failed;
@@ -32,7 +38,9 @@ internal static class SeamDeviceTests
             WriteEnvironment();
 
             Run("Native .so detour (libseamtest.so)", NativeLibraryDetour);
-            Run("Native libc detour (atoi)", LibcDetour);
+            Run("Native .so detour (10 args, mixed types)", NativeMultiArgumentDetour);
+            Run("Native libc detour (atoi, 1 arg)", LibcDetour);
+            Run("Native libc detour (strtol, 3 args)", LibcStrtolDetour);
             Run("Managed static detour (CoreCLR JIT)", ManagedDetour);
 
             Diagnostics();
@@ -132,6 +140,55 @@ internal static class SeamDeviceTests
         }
     }
 
+    private static void NativeMultiArgumentDetour()
+    {
+        nint library = NativeLibrary.Load("libseamtest.so");
+        try
+        {
+            nint address = NativeLibrary.GetExport(library, "seam_test_mix");
+            var target = Marshal.GetDelegateForFunctionPointer<NativeMix>(address);
+            // 3.0 * 2 + 1 + 2 + 4 + 5 + 6 + 7 + 8 + 9 + 10 + bias(7) = 65
+            Require(target(1, 2, 3.0, 4, 5, 6, 7, 8, 9, 10) == 65, "baseline multi-argument call");
+
+            using var coordinator = new SeamCooperativeCoordinator(TimeSpan.FromSeconds(5));
+            var options = new SeamOptions { PatchCoordinator = coordinator };
+            NativeMix? original = null;
+            NativeMix replacement = (a, b, c, d, e, f, g, h, i, j) =>
+                original!(a, b, c, d, e, f, g, h, i, j) + 1000;
+
+            var hook = global::Seam.HookUnManaged(address, replacement, out _, options);
+            try
+            {
+                original = hook.GetOriginal<NativeMix>();
+                Require(original(1, 2, 3.0, 4, 5, 6, 7, 8, 9, 10) == 65,
+                    "original multi-argument call");
+
+                using (coordinator.EnterExecution())
+                    Require(target(1, 2, 3.0, 4, 5, 6, 7, 8, 9, 10) == 1065,
+                        "replacement did not preserve general/FP/stack arguments");
+
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                // 4.0 * 2 + 2 + 3 + 5 + 6 + 7 + 8 + 9 + 10 + 11 + bias(7) = 76
+                using (coordinator.EnterExecution())
+                    Require(target(2, 3, 4.0, 5, 6, 7, 8, 9, 10, 11) == 1076,
+                        "hook lost after GC");
+            }
+            finally
+            {
+                hook.Release();
+            }
+
+            using (coordinator.EnterExecution())
+                Require(target(1, 2, 3.0, 4, 5, 6, 7, 8, 9, 10) == 65,
+                    "Release did not restore the native entry");
+        }
+        finally
+        {
+            NativeLibrary.Free(library);
+        }
+    }
+
     private static void LibcDetour()
     {
         nint library = NativeLibrary.Load("libc.so");
@@ -161,6 +218,43 @@ internal static class SeamDeviceTests
 
             using (coordinator.EnterExecution())
                 Require(target("7") == 7, "Release did not restore libc atoi");
+        }
+        finally
+        {
+            NativeLibrary.Free(library);
+        }
+    }
+
+    private static void LibcStrtolDetour()
+    {
+        nint library = NativeLibrary.Load("libc.so");
+        try
+        {
+            nint address = NativeLibrary.GetExport(library, "strtol");
+            var target = Marshal.GetDelegateForFunctionPointer<NativeStrtol>(address);
+            Require(target("123", 0, 10) == 123, "baseline strtol call");
+
+            using var coordinator = new SeamCooperativeCoordinator(TimeSpan.FromSeconds(5));
+            var options = new SeamOptions { PatchCoordinator = coordinator };
+            NativeStrtol? original = null;
+            NativeStrtol replacement = (text, endPointer, radix) =>
+                original!(text, endPointer, radix) * 2;
+
+            var hook = global::Seam.HookUnManaged(address, replacement, out _, options);
+            try
+            {
+                original = hook.GetOriginal<NativeStrtol>();
+                Require(original("7", 0, 10) == 7, "original strtol returned the wrong value");
+                using (coordinator.EnterExecution())
+                    Require(target("21", 0, 10) == 42, "replacement not active");
+            }
+            finally
+            {
+                hook.Release();
+            }
+
+            using (coordinator.EnterExecution())
+                Require(target("21", 0, 10) == 21, "Release did not restore libc strtol");
         }
         finally
         {

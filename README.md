@@ -151,7 +151,7 @@ Seam.Configure(new SeamOptions());
 | Android | x86 / x64 / ARM64 | libc mmap / mprotect；ARM64 缓存同步代码 |
 | macOS | x64 / ARM64 | mmap / Mach 页信息 / sys_icache_invalidate |
 
-以上为实现范围，运行时本身仍须支持所选系统/架构。**已在 Windows x64 和 WSL Ubuntu 24.04 Linux x64、.NET 10.0.14 上实际执行测试；Android 12 ARM64（.NET 11 CoreCLR）真机已验证原生 detour 与 libc detour，托管 detour 因 CoreCLR 代码堆占满 ±128 MB 分配窗口未通过（详见 [samples/Seam.Sample.Android](samples/Seam.Sample.Android/README.md)）；macOS、musl Linux、x86 和 ARM64 的其他组合实际执行尚未验证。** ARM64 与 x86/x64 指令迁移另有不依赖目标 CPU 执行的测试向量。
+以上为实现范围，运行时本身仍须支持所选系统/架构。**已在 Windows x64 和 WSL Ubuntu 24.04 Linux x64、.NET 10.0.14 上实际执行测试；Android 12 ARM64（.NET 11 CoreCLR）真机已验证原生 detour（含多参数、混合类型与栈传参）与 libc detour，托管 detour 因 CoreCLR 代码堆占满 ±128 MB 分配窗口未通过（详见 [samples/Seam.Sample.Android](samples/Seam.Sample.Android/README.md)）；macOS、musl Linux、x86 和 ARM64 的其他组合实际执行尚未验证。** ARM64 与 x86/x64 指令迁移另有不依赖目标 CPU 执行的测试向量。
 
 ## 生命周期与调用条件
 
