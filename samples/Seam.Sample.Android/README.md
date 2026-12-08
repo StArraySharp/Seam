@@ -1,0 +1,74 @@
+# Seam.Sample.Android
+
+.NET 11 Android 真机验证工程，用于在 Android ARM64 设备上实际执行 Seam 的托管与原生 detour。
+
+## 环境
+
+- .NET SDK **11.0.100**（工程目录内有独立 `global.json`；Android 在 .NET 11 上只支持 CoreCLR）
+- `android` workload：`dotnet workload install android`（本文使用 37.2.31）
+- Android SDK API 37、JDK 17
+- 可选：NDK（仅在需要重新编译 `native/arm64-v8a/libseamtest.so` 时）
+
+> 该工程有意不加入根目录的 `Seam.slnx`：仓库根 `global.json` 固定使用 .NET 10 SDK，而本工程需要 .NET 11 SDK。
+
+## 构建、安装与运行
+
+```bash
+cd samples/Seam.Sample.Android
+dotnet build -c Debug
+adb install -r -t bin/Debug/net11.0-android/com.starraysharp.seam.sample-Signed.apk
+adb shell am force-stop com.starraysharp.seam.sample
+adb shell monkey -p com.starraysharp.seam.sample -c android.intent.category.LAUNCHER 1
+adb logcat -s SeamDevice
+```
+
+也可以直接用 MSBuild 安装：
+
+```bash
+dotnet build -c Debug -t:Install
+```
+
+应用启动后会自动运行测试，结果同时显示在界面上并输出到 `logcat`（tag：`SeamDevice`）。
+
+## 测试内容
+
+| 测试 | 说明 |
+| --- | --- |
+| Native .so detour | 对 NDK 编译的 `libseamtest.so` 中 `seam_test_add` 安装/调用 original/释放 |
+| Native libc detour | 对 bionic `libc.so` 的 `atoi` 安装/调用 original/释放 |
+| Managed static detour | 对 CoreCLR JIT 编译的静态方法安装托管 detour，覆盖 GC、Disable/Enable/Release |
+| Diagnostics | 统计目标地址 ±128 MB 范围内 `/proc/self/maps` 的映射与空洞 |
+
+`native/seamtest.c` 是 `libseamtest.so` 的源码。重新编译（Windows）：
+
+```bat
+set ANDROID_NDK_HOME=D:\AndroidSDK\ndk\27.2.12479018
+"%ANDROID_NDK_HOME%\toolchains\llvm\prebuilt\windows-x86_64\bin\aarch64-linux-android24-clang.cmd" ^
+  -shared -fPIC -O2 -fvisibility=hidden -Wl,-z,max-page-size=16384 ^
+  -o native\arm64-v8a\libseamtest.so native\seamtest.c
+```
+
+## 实测结果
+
+设备：HUAWEI JEF-AN00，Android 12（API 31），arm64-v8a，.NET 11.0.0 CoreCLR。
+
+![screenshot](screenshot.png)
+
+```
+PASS  Native .so detour (libseamtest.so)
+PASS  Native libc detour (atoi)
+FAIL  Managed static detour (CoreCLR JIT)
+      Cannot allocate 8192 bytes within the Arm64 branch range of 0x76B82E79B0
+
+Diagnostics
+  JIT target 0x76B8E022B0
+    255 of 256 MB mapped, gaps >= 8 KB: 0
+  libc atoi  0x782D299D30
+    247 of 256 MB mapped, gaps >= 8 KB: 1, largest gap 8935 KB
+```
+
+结论：
+
+- Android ARM64 **原生 detour 可用**。`libseamtest.so` 和 `libc.so` 的 `atoi` 都能完成安装、调用 original、释放并恢复入口，说明 `mmap`/`mprotect`、ARM64 重定位和缓存同步在 Android 12 上工作正常。
+- Android 上的 **托管 detour 当前受分配器限制**。ARM64 的 `B/BL` 只有 ±128 MB 范围，而 .NET 11 Android 的 CoreCLR 会在 JIT 代码周围保留巨大的代码堆地址空间：实测目标地址 ±128 MB 内 255/256 MB 已被映射，没有任何 ≥8 KB 的空洞，因此 `NativeMemory.Allocate(near:)` 无法放置 trampoline。
+- 这意味着要让 `HookManaged` 在 Android/CoreCLR 上工作，需要为入口补丁增加**远跳转**方案（例如用 `movz/movk` + `br` 覆盖 20 字节，或在 CoreCLR 代码堆内分配 relay），而不是依赖入口附近的 trampoline 分配。

@@ -151,7 +151,7 @@ Seam.Configure(new SeamOptions());
 | Android | x86 / x64 / ARM64 | libc mmap / mprotect；ARM64 缓存同步代码 |
 | macOS | x64 / ARM64 | mmap / Mach 页信息 / sys_icache_invalidate |
 
-以上为实现范围，运行时本身仍须支持所选系统/架构。**已在 Windows x64 和 WSL Ubuntu 24.04 Linux x64、.NET 10.0.14 上实际执行测试；Android、macOS、musl Linux、x86 和 ARM64 实际执行尚未验证。** ARM64 与 x86/x64 指令迁移另有不依赖目标 CPU 执行的测试向量。
+以上为实现范围，运行时本身仍须支持所选系统/架构。**已在 Windows x64 和 WSL Ubuntu 24.04 Linux x64、.NET 10.0.14 上实际执行测试；Android 12 ARM64（.NET 11 CoreCLR）真机已验证原生 detour 与 libc detour，托管 detour 因 CoreCLR 代码堆占满 ±128 MB 分配窗口未通过（详见 [samples/Seam.Sample.Android](samples/Seam.Sample.Android/README.md)）；macOS、musl Linux、x86 和 ARM64 的其他组合实际执行尚未验证。** ARM64 与 x86/x64 指令迁移另有不依赖目标 CPU 执行的测试向量。
 
 ## 生命周期与调用条件
 
@@ -169,7 +169,7 @@ Seam.Configure(new SeamOptions());
 
 ## 支持边界
 
-- **托管 Hook 需要 JIT 和 Reflection.Emit。** NativeAOT、Mono full-AOT 和 Android 的 AOT-only 托管方法不能使用 `HookManaged`。Android Mono JIT 的具体入口和动态代码策略仍需设备验证。
+- **托管 Hook 需要 JIT 和 Reflection.Emit。** NativeAOT、Mono full-AOT 和 Android 的 AOT-only 托管方法不能使用 `HookManaged`。.NET 11 Android 使用 CoreCLR；实测其 JIT 代码堆预留会占满目标地址 ±128 MB 范围，`HookManaged` 目前无法分配 trampoline，原生 `HookUnManaged` 不受影响（见 [samples/Seam.Sample.Android](samples/Seam.Sample.Android/README.md)）。
 - 已经内联到调用者的方法不会被入口 Hook 拦截。建议目标使用 `NoInlining`，并在调用者编译之前安装。`NoOptimization` 可让演示方法保留较长序言，但不能代替 `NoInlining`。
 - 只支持非泛型托管方法。拒绝泛型方法、泛型声明类型、值类型实例方法、实例方法按值返回结构体、P/Invoke、`UnmanagedCallersOnly`、runtime/internal-call、synchronized 和 varargs 方法。虚方法 Hook 针对所选实现体；派生类重写有独立入口。
 - 不接入 profiler/ReJIT，也不跟踪 Hot Reload 和运行时代码版本替换。ReadyToRun、特殊 runtime thunk、混淆壳以及版本变化后的入口需独立验证。

@@ -1,0 +1,29 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net11.0-android</TargetFramework>
+    <SupportedOSPlatformVersion>24</SupportedOSPlatformVersion>
+    <OutputType>Exe</OutputType>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>SeamSampleAndroid</RootNamespace>
+    <ApplicationId>com.starraysharp.seam.sample</ApplicationId>
+    <ApplicationVersion>1</ApplicationVersion>
+    <ApplicationDisplayVersion>1.0</ApplicationDisplayVersion>
+
+    <!-- .NET 11 Android is CoreCLR-only; managed hooks require tiered compilation off. -->
+    <AndroidLinkMode>None</AndroidLinkMode>
+    <TieredCompilation>false</TieredCompilation>
+
+    <!-- Ship a self-contained APK instead of relying on fast deployment. -->
+    <EmbedAssembliesIntoApk>true</EmbedAssembliesIntoApk>
+    <RuntimeIdentifiers>android-arm64</RuntimeIdentifiers>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../../Seam.csproj" />
+  </ItemGroup>
+  <!-- native/arm64-v8a/libseamtest.so is picked up by the default AndroidNativeLibrary glob. -->
+
+
+</Project>
