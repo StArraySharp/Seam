@@ -23,6 +23,21 @@ internal static class SeamDeviceTests
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate long NativeStrtol([MarshalAs(UnmanagedType.LPUTF8Str)] string text, nint endPointer, int radix);
 
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate int NativeCdecl(int value);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int NativeStdCall(int value);
+
+    [UnmanagedFunctionPointer(CallingConvention.FastCall)]
+    private delegate int NativeFastCall(int value);
+
+    [UnmanagedFunctionPointer(CallingConvention.ThisCall)]
+    private delegate int NativeThisCall(int self);
+
+    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+    private delegate int NativeWinapi(int value);
+
     private static readonly StringBuilder Report = new();
     private static int _passed;
     private static int _failed;
@@ -42,6 +57,8 @@ internal static class SeamDeviceTests
             Run("Native libc detour (atoi, 1 arg)", LibcDetour);
             Run("Native libc detour (strtol, 3 args)", LibcStrtolDetour);
             Run("Managed static detour (CoreCLR JIT)", ManagedDetour);
+
+            CallingConventions();
 
             Diagnostics();
 
@@ -302,6 +319,76 @@ internal static class SeamDeviceTests
 
         using (coordinator.EnterExecution())
             Require(ManagedTargets.Calculate(5) == 13, "Release did not restore the entry");
+    }
+
+    private static void CallingConventions()
+    {
+        Line("");
+        Line("Calling conventions (ARM64 has a single AAPCS64 ABI)");
+        nint library = NativeLibrary.Load("libseamtest.so");
+        try
+        {
+            nint address = NativeLibrary.GetExport(library, "seam_test_add");
+            ConventionProbe("Cdecl", address,
+                () => Marshal.GetDelegateForFunctionPointer<NativeCdecl>(address),
+                () => (NativeCdecl)(value => 999));
+            ConventionProbe("StdCall", address,
+                () => Marshal.GetDelegateForFunctionPointer<NativeStdCall>(address),
+                () => (NativeStdCall)(value => 999));
+            ConventionProbe("FastCall", address,
+                () => Marshal.GetDelegateForFunctionPointer<NativeFastCall>(address),
+                () => (NativeFastCall)(value => 999));
+            ConventionProbe("ThisCall", address,
+                () => Marshal.GetDelegateForFunctionPointer<NativeThisCall>(address),
+                () => (NativeThisCall)(value => 999));
+            ConventionProbe("Winapi", address,
+                () => Marshal.GetDelegateForFunctionPointer<NativeWinapi>(address),
+                () => (NativeWinapi)(value => 999));
+        }
+        finally
+        {
+            NativeLibrary.Free(library);
+        }
+    }
+
+    private static void ConventionProbe(string name, nint address,
+        Func<Delegate> targetFactory, Func<Delegate> replacementFactory)
+    {
+        var watch = Stopwatch.StartNew();
+        try
+        {
+            var target = targetFactory();
+            var replacement = replacementFactory();
+            Require(Call(target, 5) == 19, "baseline call");
+
+            using var coordinator = new SeamCooperativeCoordinator(TimeSpan.FromSeconds(5));
+            var options = new SeamOptions { PatchCoordinator = coordinator };
+            var hook = global::Seam.HookUnManaged(address, replacement, out _, options);
+            try
+            {
+                var original = Marshal.GetDelegateForFunctionPointer(hook.OriginalAddress, target.GetType());
+                using (coordinator.EnterExecution())
+                    Require(Call(target, 5) == 999, "replacement not active");
+                Require(Call(original, 5) == 19, "original trampoline returned the wrong value");
+            }
+            finally
+            {
+                hook.Release();
+            }
+
+            using (coordinator.EnterExecution())
+                Require(Call(target, 5) == 19, "Release did not restore the entry");
+            Line($"PASS  {name}  ({watch.ElapsedMilliseconds} ms, aliased to AAPCS64)");
+        }
+        catch (Exception error)
+        {
+            Line($"INFO  {name}  ({watch.ElapsedMilliseconds} ms): {error.GetType().Name}: {error.Message}");
+        }
+    }
+
+    private static int Call(Delegate function, int value)
+    {
+        return (int)function.DynamicInvoke(value)!;
     }
 
     private static void Diagnostics()

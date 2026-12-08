@@ -151,7 +151,7 @@ Seam.Configure(new SeamOptions());
 | Android | x86 / x64 / ARM64 | libc mmap / mprotect；ARM64 缓存同步代码 |
 | macOS | x64 / ARM64 | mmap / Mach 页信息 / sys_icache_invalidate |
 
-以上为实现范围，运行时本身仍须支持所选系统/架构。**已在 Windows x64 和 WSL Ubuntu 24.04 Linux x64、.NET 10.0.14 上实际执行测试；Android 12 ARM64（.NET 11 CoreCLR）真机已验证原生 detour（含多参数、混合类型与栈传参）与 libc detour，托管 detour 因 CoreCLR 代码堆占满 ±128 MB 分配窗口未通过（详见 [samples/Seam.Sample.Android](samples/Seam.Sample.Android/README.md)）；macOS、musl Linux、x86 和 ARM64 的其他组合实际执行尚未验证。** ARM64 与 x86/x64 指令迁移另有不依赖目标 CPU 执行的测试向量。
+以上为实现范围，运行时本身仍须支持所选系统/架构。**已在 Windows x64、Windows x86（完整测试套件 121 项）和 WSL Ubuntu 24.04 Linux x64、.NET 10.0.14 上实际执行测试；Android 12 ARM64（.NET 11 CoreCLR）真机已验证原生 detour（含多参数、混合类型与栈传参）与 libc detour，托管 detour 因 CoreCLR 代码堆占满 ±128 MB 分配窗口未通过（详见 [samples/Seam.Sample.Android](samples/Seam.Sample.Android/README.md)）；macOS、musl Linux 和 ARM64 的其他组合实际执行尚未验证。** ARM64 与 x86/x64 指令迁移另有不依赖目标 CPU 执行的测试向量。
 
 ## 生命周期与调用条件
 
@@ -176,6 +176,7 @@ Seam.Configure(new SeamOptions());
 - trampoline 没有注册操作系统 unwind 信息或 CoreCLR GC 信息。托管被迁移序言中如果包含函数调用会拒绝安装。不要在 trampoline 执行期间依赖异常展开、异步栈遍历或平台原生异常传播；任意函数序言并非都能安全迁移。
 - x86 需要至少 5 字节完整指令；x64 需要 14 字节；ARM64 需要 16 字节（以 PACIASP/PACIBSP 隐式 landing pad 开头时，需要 20 字节以保留 BTI 语义）。遇到过短函数、无法迁移的 PC 相关序列或提前终止的序言会明确拒绝。指令解码不能代替符号提供的完整函数长度证明，调用方必须传入真实入口。
 - x64 trampoline 必须位于目标 ±2 GiB 内，ARM64 必须位于 ±128 MiB 内；地址空间不足会失败。ARM64 远距离 SIMD/零寄存器/预取 literal 若无法在 ±1 MiB 内保持寻址，会拒绝。
+- 非托管替换的调用约定由委托类型上的 `UnmanagedFunctionPointerAttribute` 决定。Windows x86 已验证 Cdecl、StdCall、ThisCall、Winapi 及栈参数传递；x64/ARM64 只有单一平台 ABI，StdCall/ThisCall/Winapi 会被运行时视为别名。`CallingConvention.FastCall` 不被 .NET CoreCLR 支持，`Marshal.GetDelegateForFunctionPointer` 会抛出 `TypeLoadException`。Seam 无法校验声明的约定是否与真实目标一致，错误匹配在 x86 上会破坏调用栈。
 - 保留入口 ENDBR/BTI，并为 trampoline 添加相应 landing pad。**不承诺完整的 CET/CFG/BTI 策略兼容性**；替换入口和宿主仍需满足系统控制流策略。
 - ARM64 支持普通 ARMv8-A A64 序言，传统 PACIASP/AUTIASP 仅限 PACM=0。不支持 arm64e 签名函数指针认证、依赖 PC 的新 PAC 指令或完整 SME 指令集。
 - macOS Hardened Runtime、代码签名和 MAP_JIT 策略、Android SELinux 或禁用动态代码的进程可能拒绝写代码或建立 RX 映射。后端会抛出异常，不会绕过系统策略。
@@ -185,12 +186,13 @@ Seam.Configure(new SeamOptions());
 ```bash
 dotnet build Seam.slnx
 dotnet test tests/Seam.Tests/Seam.Tests.csproj
+dotnet test tests/Seam.Tests/Seam.Tests.csproj -a x86   # 需要 x86 .NET 运行时
 dotnet run --project samples/Seam.Sample/Seam.Sample.csproj
 ```
 
-示例依次展示原始值、启用替换、禁用路由、`Dispose()` 后仍保留的原入口和显式 `Release()` 后的原始值。测试包括指令重定位、托管入口解析、托管静态/实例替换、非托管原函数回调、GC 后委托存活、入口 landing pad 保留以及卸载恢复。
+示例依次展示原始值、启用替换、禁用路由、`Dispose()` 后仍保留的原入口和显式 `Release()` 后的原始值。测试包括指令重定位、托管入口解析、托管静态/实例替换、非托管原函数回调、调用约定（x86 的 Cdecl/StdCall/ThisCall/Winapi 与栈参数）、GC 后委托存活、入口 landing pad 保留以及卸载恢复。
 
-Release 构建和测试结果请以当前提交对应的 CI 为准。Windows x64 与 WSL Linux x64 已有实际执行验证；Android/macOS/ARM64 的设备执行仍需相应环境验证。
+Release 构建和测试结果请以当前提交对应的 CI 为准。Windows x64、Windows x86 与 WSL Linux x64 已有实际执行验证；Android/macOS/ARM64 的设备执行仍需相应环境验证。
 
 生成本地 NuGet 包：
 

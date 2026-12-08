@@ -218,6 +218,8 @@ public sealed class X86RelocationTests
     [Fact]
     public void FarRipRelativeOperandIsRejectedInsteadOfLoadingTheWrongAddress()
     {
+        if (IntPtr.Size != 8)
+            return; // 32-bit hosts cannot represent the 64-bit source address this test needs.
         // Addresses below 4 GiB may be represented with an EIP-relative operand
         // even from a far 64-bit trampoline, so use a genuine 64-bit data address.
         long highSource = 0x100000000;
