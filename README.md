@@ -201,3 +201,24 @@ dotnet pack Seam.csproj -c Release -o artifacts/packages
 ```
 
 NuGet 包依赖 Iced，部署时应通过 NuGet 恢复传递依赖；直接引用 DLL 时需一并分发 `Iced.dll`。
+
+## GitHub Actions 发布 NuGet
+
+仓库包含 [`.github/workflows/nuget-publish.yml`](.github/workflows/nuget-publish.yml)。工作流会在 GitHub Release 发布时自动执行，也支持从 Actions 页面手动运行：
+
+1. 在两个平台的 Release 配置上恢复、构建并运行测试。
+2. 使用 `Seam.csproj` 的 `PackageVersion` 生成并校验 `.nupkg`。
+3. 通过 NuGet.org Trusted Publishing 获取一小时有效的临时 API Key，再上传包。
+
+手动运行时 `publish` 默认关闭，只生成工作流 artifact；需要上传时将其设为 `true`。Release tag 必须等于包版本 `1.0.0` 或 `v1.0.0`。
+
+首次使用前，在 NuGet.org 的 **Trusted Publishing** 页面添加策略：
+
+| 字段 | 值 |
+| --- | --- |
+| Repository Owner | `StArraySharp` |
+| Repository | `Seam` |
+| Workflow File | `nuget-publish.yml` |
+| Environment | 留空 |
+
+NuGet 用户名默认为 `StArray`。如账号名不同，在 GitHub 仓库的 Actions Variables 中设置 `NUGET_USER`。策略生效后，无需在 GitHub 保存长期 `NUGET_API_KEY` Secret；工作流通过 `id-token: write` 权限向 NuGet.org 交换临时 Key。

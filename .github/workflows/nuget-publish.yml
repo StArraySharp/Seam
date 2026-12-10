@@ -1,0 +1,160 @@
+name: Publish NuGet
+
+on:
+  release:
+    types:
+      - published
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the generated package to nuget.org
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+  DOTNET_NOLOGO: "1"
+
+concurrency:
+  group: nuget-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - windows-latest
+          - ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+
+      - name: Restore dependencies
+        run: dotnet restore Seam.slnx
+
+      - name: Build Release with warnings as errors
+        run: dotnet build Seam.slnx --configuration Release --no-restore -warnaserror
+
+      - name: Run tests
+        run: dotnet test tests/Seam.Tests/Seam.Tests.csproj --configuration Release --no-build --no-restore
+
+  package:
+    name: Package
+    needs:
+      - test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version.outputs.value }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+
+      - name: Resolve and validate package version
+        id: version
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          version="$(dotnet msbuild Seam.csproj -nologo -getProperty:PackageVersion | tail -n 1 | tr -d '\r')"
+          if [[ -z "$version" ]]; then
+            echo "PackageVersion is empty." >&2
+            exit 1
+          fi
+
+          if [[ -n "$RELEASE_TAG" && "$RELEASE_TAG" != "$version" && "$RELEASE_TAG" != "v$version" ]]; then
+            echo "Release tag $RELEASE_TAG does not match package version $version." >&2
+            exit 1
+          fi
+
+          echo "value=$version" >> "$GITHUB_OUTPUT"
+          echo "Packaging StArray.Seam $version."
+
+      - name: Restore package dependencies
+        run: dotnet restore Seam.csproj
+
+      - name: Create NuGet package
+        run: >-
+          dotnet pack Seam.csproj
+          --configuration Release
+          --no-restore
+          --output artifacts/packages
+          -p:ContinuousIntegrationBuild=true
+
+      - name: Verify package artifact
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          set -euo pipefail
+          package="artifacts/packages/StArray.Seam.$VERSION.nupkg"
+          test -f "$package"
+          sha256sum "$package"
+
+      - name: Upload package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nuget-package
+          path: artifacts/packages/*.nupkg
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Publish nuget.org
+    needs:
+      - package
+    if: ${{ github.event_name == 'release' || inputs.publish == true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Download package artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: nuget-package
+          path: artifacts/packages
+
+      - name: Log in to nuget.org with OIDC
+        id: nuget-login
+        uses: NuGet/login@v1
+        with:
+          user: ${{ vars.NUGET_USER || 'StArray' }}
+
+      - name: Push package
+        shell: bash
+        env:
+          NUGET_API_KEY: ${{ steps.nuget-login.outputs.NUGET_API_KEY }}
+          VERSION: ${{ needs.package.outputs.version }}
+        run: |
+          set -euo pipefail
+          dotnet nuget push "artifacts/packages/StArray.Seam.$VERSION.nupkg" \
+            --api-key "$NUGET_API_KEY" \
+            --source https://api.nuget.org/v3/index.json \
+            --skip-duplicate \
+            --timeout 600
